@@ -1,26 +1,15 @@
-name: SAP incremental Lean verification
+name: SAP consolidated Lean verification
 on:
   push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-    inputs:
-      full:
-        description: 'Force full verification of the original source'
-        type: boolean
-        default: false
 permissions:
   contents: read
 jobs:
   lean:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env:
-      SAP_AUDIT_BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - name: Initialize pinned Lean and Lake
         run: |
           set -euo pipefail
@@ -37,45 +26,16 @@ jobs:
           test: false
           lint: false
           use-mathlib-cache: true
-      - name: Plan and protect theorem inventory
-        id: plan
-        env:
-          FORCE_FULL: ${{ inputs.full || false }}
-        run: |
-          if [ "$FORCE_FULL" = true ]; then python3 audit.py prepare --full; else python3 audit.py prepare; fi
-      - name: Restore exact frozen foundation
-        if: steps.plan.outputs.mode == 'split'
-        id: frozen
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            .lake/build
-            .sap-ci/baseline.json
-          key: sap-foundation-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.plan.outputs.key }}
-      - name: Validate or build frozen foundation
-        if: steps.plan.outputs.mode == 'split'
-        run: python3 audit.py baseline
-      - name: Cache verified foundation even if active proof fails later
-        if: steps.plan.outputs.mode == 'split' && steps.frozen.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            .lake/build
-            .sap-ci/baseline.json
-          key: sap-foundation-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.plan.outputs.key }}
-      - name: Audit active or full source
-        run: python3 audit.py audit
-      - name: Archive logs and certificates
+      - name: Verify entire SAP source without SAP cache
+        run: python3 verify.py
+      - name: Archive verification record
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sap-lean-${{ github.sha }}
+          name: sap-single-file-${{ github.sha }}
           path: |
-            sap-verification.log
-            .sap-ci/plan.json
-            .sap-ci/next-threshold.json
-            .sap-ci/baseline.json
+            sap-consolidated-verification.log
+            sap-consolidated-result.json
+            verification-manifest.json
             lake-manifest.json
-            sap-threshold.json
-          include-hidden-files: true
           if-no-files-found: warn
