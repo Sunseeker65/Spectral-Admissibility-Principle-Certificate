@@ -1,0 +1,101 @@
+name: SAP independent kernel verification (Nanoda)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nanoda:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Confirm exact consolidated certificate and toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p nanoda-report
+          git rev-parse HEAD | tee nanoda-report/commit.txt
+          sha256sum SAP.lean | tee nanoda-report/source-sha256.txt
+          test "$(cat lean-toolchain)" = 'leanprover/lean4:v4.36.0'
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          m = json.loads(pathlib.Path('verification-manifest.json').read_text())
+          digest = hashlib.sha256(pathlib.Path('SAP.lean').read_bytes()).hexdigest()
+          assert digest == m['sha256'] == 'b40d1c77347c94e81606bbd6461eccd01678e9556baa089c93276a744da8e59b'
+          targets = m['expected_reports']
+          assert len(targets) == len(set(targets)) == 1999
+          assert all(isinstance(n, str) and n and not any(c.isspace() for c in n) for n in targets)
+          pathlib.Path('nanoda-report/targets.txt').write_text('\n'.join(targets) + '\n')
+          print('Confirmed exact consolidated SAP source and 1999 distinct export targets.')
+          PY
+
+      - name: Initialize pinned Lean and Lake
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          if [ ! -f lake-manifest.json ]; then lake update; fi
+          lean --version | tee nanoda-report/lean-version.txt
+          grep -F 'version 4.36.0' nanoda-report/lean-version.txt
+
+      - uses: leanprover/lean-action@v1
+        with:
+          auto-config: false
+          build: false
+          test: false
+          lint: false
+          use-mathlib-cache: true
+
+      - name: Build SAP certificate for export
+        run: |
+          set -euo pipefail
+          lake build SAP 2>&1 | tee nanoda-report/build.log
+
+      - name: Export all 1999 listed declarations and their dependencies
+        run: |
+          set -euo pipefail
+          BIN="$(lean --print-prefix)/bin"
+          test -x "$BIN/leanexport"
+          test -x "$BIN/nanoda_bin"
+          sha256sum "$BIN/leanexport" "$BIN/nanoda_bin" | tee nanoda-report/checker-sha256.txt
+          mapfile -t targets < nanoda-report/targets.txt
+          test "${#targets[@]}" -eq 1999
+          lake env "$BIN/leanexport" SAP -- "${targets[@]}" > sap-proof.ndjson 2> nanoda-report/export.log
+          test -s sap-proof.ndjson
+          sha256sum sap-proof.ndjson | tee nanoda-report/export-sha256.txt
+          wc -lc sap-proof.ndjson | tee nanoda-report/export-size.txt
+
+      - name: Replay proof terms with independent Rust kernel
+        run: |
+          set -euo pipefail
+          BIN="$(lean --print-prefix)/bin"
+          cat > nanoda-report/nanoda-config.json <<'JSON'
+          {
+            "export_file_path": "sap-proof.ndjson",
+            "use_stdin": false,
+            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "unpermitted_axiom_hard_error": true,
+            "nat_extension": true,
+            "string_extension": true,
+            "print_success_message": true
+          }
+          JSON
+          "$BIN/nanoda_bin" nanoda-report/nanoda-config.json 2>&1 | tee nanoda-report/nanoda.log
+          printf 'PASS: Nanoda accepted the exported proof dependencies of the 1999 manifest targets.\n' | tee nanoda-report/result.txt
+
+      - name: Archive independent verification record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sap-nanoda-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            nanoda-report/
+            verification-manifest.json
+            lake-manifest.json
+          if-no-files-found: warn
